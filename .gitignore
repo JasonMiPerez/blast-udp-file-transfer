@@ -1,0 +1,22 @@
+# Local build output
+/build/
+/bin/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.dSYM/
+
+# Local transfer files; keep the folder instructions
+/data/*
+!/data/README.md
+
+# Machine-specific files and credentials
+.DS_Store
+.idea/
+.vscode/
+.env
+.env.*
+!.env.example
+*.log
