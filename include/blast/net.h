@@ -20,8 +20,8 @@ using Clock = std::chrono::steady_clock;   // monotonic clock for all timers
 struct Garbler {
     std::mt19937 rng;
     std::bernoulli_distribution drop;
-    std::array<uint64_t, 6> attempts{};   // indexed by message type 1..5
-    std::array<uint64_t, 6> drops{};
+    std::array<uint64_t, MSG_TYPES + 1> attempts{};   // indexed by message type 1..MSG_TYPES
+    std::array<uint64_t, MSG_TYPES + 1> drops{};
     Garbler(double p, uint32_t seed) : rng(seed), drop(p) {}
 };
 
@@ -30,9 +30,9 @@ struct Garbler {
 inline bool send_with_loss(int sock, const sockaddr_in& to,
                            const std::vector<uint8_t>& msg, Garbler& g) {
     int t = msg.empty() ? 0 : msg[0];
-    if (t >= 1 && t <= 5) g.attempts[t]++;
+    if (t >= 1 && t <= MSG_TYPES) g.attempts[t]++;
     if (g.drop(g.rng)) {
-        if (t >= 1 && t <= 5) g.drops[t]++;
+        if (t >= 1 && t <= MSG_TYPES) g.drops[t]++;
         return true;
     }
     ssize_t n = sendto(sock, msg.data(), msg.size(), 0,
@@ -61,15 +61,15 @@ inline bool resolve(const char* host, uint16_t port, sockaddr_in& out) {
 }
 
 // Request 1 MiB kernel buffers and report what the OS actually granted.
-inline void set_socket_buffers(int sock) {
+inline void set_socket_buffers(int sock, bool verbose = true) {
     int want = 1 << 20, got = 0;
     socklen_t len = sizeof(got);
     setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &want, sizeof(want));
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &want, sizeof(want));
     getsockopt(sock, SOL_SOCKET, SO_SNDBUF, &got, &len);
-    std::printf("socket sndbuf=%d", got);
+    if (verbose) std::printf("socket sndbuf=%d", got);
     getsockopt(sock, SOL_SOCKET, SO_RCVBUF, &got, &len);
-    std::printf(" rcvbuf=%d\n", got);
+    if (verbose) std::printf(" rcvbuf=%d\n", got);
 }
 
 } // namespace blast

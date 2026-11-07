@@ -50,5 +50,20 @@ int main() {
     assert(num_records(10485760) == 40960);
     assert(num_records(257) == 2 && record_len(2, 257) == 1);
 
+    // Other record sizes: 10 MiB at 1024 B -> 10,240 records; short final record
+    assert(num_records(10485760, 1024) == 10240);
+    assert(num_records(1500, 512) == 3 && record_len(3, 1500, 512) == 476);
+    assert(valid_rec_size(512) && !valid_rec_size(300));
+
+    // Records per packet keep the datagram within one 1500-byte frame
+    assert(recs_per_pkt(256) == 5 && recs_per_pkt(512) == 2 && recs_per_pkt(1024) == 1);
+    for (uint16_t rs : {256, 512, 1024})
+        assert(7 + 8 * MAX_SEGS + recs_per_pkt(rs) * rs <= int(UDP_PAYLOAD_MAX));
+
+    // DISCONNECT: 5 bytes
+    auto x = encode_disconnect(7);
+    assert(x.size() == 5 && decode_disconnect(x.data(), x.size()) == 7u);
+    assert(peek_type(x.data(), x.size()) == MsgType::DISCONNECT);
+
     std::printf("protocol_test: all checks passed\n");
 }

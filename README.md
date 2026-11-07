@@ -10,8 +10,48 @@ until the blast is complete.
 
 ## Status
 
-Repository setup and planning only. The sender, receiver, garbler, tests, and build
-configuration have not been implemented. There are no build or run commands yet.
+| Part | State |
+| --- | --- |
+| Shared protocol (`include/blast/protocol.h`, `net.h`) | Done: all message formats, garbler, record helpers |
+| Sender (`src/sender/sender.cpp`) | Done: setup, blasts, REC_MISS repair, DISCONNECT, disk-reader thread, stats |
+| Receiver (`src/receiver/`) | Not started (Jason) |
+| Experiment scripts and graph | Not started |
+
+`tests/test_receiver.cpp` is only a stub that answers `FILE_HDR`; it does not
+answer `IS_BLAST_OVER`, so with it the sender completes setup and then times out.
+
+## Build and run the sender
+
+```sh
+make            # builds bin/sender, bin/test_receiver, bin/protocol_test
+make test       # protocol encode/decode checks
+
+./bin/sender <host> <port> <file> [--rec 256|512|1024] [--m 200..10000]
+             [--loss p] [--seed s] [--timeout ms] [--adaptive] [--csv path] [--quiet]
+```
+
+- `--loss p` drops each outgoing packet with probability `p` (the garbler);
+  `--seed` makes a run repeatable.
+- `--adaptive` sets the `IS_BLAST_OVER` timeout from measured round-trip times
+  (smoothed RTT + 4 x deviation, Karn's rule, capped backoff) instead of a fixed
+  `--timeout` (default 500 ms).
+- `--csv` appends one line per run (time, throughput in Mbps, packets sent,
+  dropped, retransmitted, timeouts) for the throughput-vs-loss graph.
+- Throughput = file size x 8 / time from the first `FILE_HDR` to the final empty
+  `REC_MISS`.
+
+### Notes for the receiver (protocol changes on Nov 7)
+
+- New message `DISCONNECT` (type 6, 5 bytes: type + xid). The sender sends three
+  copies after the last blast; the receiver should still linger in case all
+  are lost.
+- Record size is per transfer (256, 512 or 1024, from `FILE_HDR`): use
+  `num_records(size, rec)`, `record_offset(k, rec)`, `record_len(k, size, rec)`.
+  DATA packets carry `recs_per_pkt(rec)` records at most (5, 2 or 1).
+- `M_MAX` is now 10,000 (handout range). The receiver may answer `FILE_HDR_ACK`
+  with a smaller M; the sender uses whatever M the ACK carries.
+- `REC_MISS` may list at most 150 ranges; list the first 150 and the sender
+  will ask again for the rest.
 
 ## Planned implementation
 

@@ -11,16 +11,19 @@
 namespace blast {
 
 // ---- Chosen sizes (proposal Section 3) ----
-constexpr uint16_t REC_SIZE          = 256;   // bytes per record
-constexpr int      MAX_RECS_PER_PKT  = 5;     // records per DATA packet
+constexpr uint16_t REC_SIZE          = 256;   // default bytes per record (256, 512 or 1024 allowed)
+constexpr int      MAX_RECS_PER_PKT  = 5;     // records per DATA packet (team cap; handout allows 16)
 constexpr int      MAX_SEGS          = 5;     // segment descriptors per DATA packet
-constexpr uint16_t M_MIN             = 200;   // blast size limits
-constexpr uint16_t M_MAX             = 1000;
+constexpr size_t   UDP_PAYLOAD_MAX   = 1472;  // 1500-byte MTU - 20 IP - 8 UDP: keeps packets unfragmented
+constexpr uint16_t M_MIN             = 200;   // blast size limits (handout: 200..10000)
+constexpr uint16_t M_MAX             = 10000;
 constexpr uint16_t M_DEFAULT         = 1000;
 constexpr int      MAX_MISS_RANGES   = 150;   // ranges per REC_MISS
 constexpr size_t   MAX_DGRAM         = 2048;  // receive scratch buffer
 constexpr int      TIMEOUT_MS        = 500;   // control timeout
-constexpr int      MAX_RETRIES       = 10;    // retransmissions after first attempt
+constexpr int      MAX_RETRIES       = 30;    // consecutive retransmissions before giving up
+                                              // (at 40% loss each way a query/reply pair fails
+                                              // 64% of the time; 0.64^31 is about 1 in a million)
 constexpr int      BLAST_DEADLINE_MS = 60000; // per-blast repair deadline
 
 enum class MsgType : uint8_t {
@@ -29,7 +32,9 @@ enum class MsgType : uint8_t {
     DATA          = 3,
     IS_BLAST_OVER = 4,
     REC_MISS      = 5,
+    DISCONNECT    = 6,
 };
+constexpr int MSG_TYPES = 6;   // highest type number
 
 struct Range { uint32_t st; uint32_t end; };  // inclusive record numbers, records start at 1
 
@@ -39,13 +44,21 @@ struct IsBlastOver{ uint32_t xid; uint32_t first; uint32_t last; };
 struct RecMiss    { uint32_t xid; uint32_t first; uint32_t last; std::vector<Range> ranges; };
 struct DataView   { uint32_t xid; std::vector<Range> segs; const uint8_t* payload; size_t payload_len; };
 
-// ---- Record helpers ----
-inline uint64_t num_records(uint64_t file_size) { return (file_size + REC_SIZE - 1) / REC_SIZE; }
-inline uint64_t record_offset(uint32_t k)       { return uint64_t(k - 1) * REC_SIZE; }
-inline size_t   record_len(uint32_t k, uint64_t file_size) {
-    uint64_t off = record_offset(k);
+// ---- Record helpers (records are numbered from 1) ----
+inline bool valid_rec_size(uint16_t rs) { return rs == 256 || rs == 512 || rs == 1024; }
+inline uint64_t num_records(uint64_t file_size, uint16_t rs = REC_SIZE) { return (file_size + rs - 1) / rs; }
+inline uint64_t record_offset(uint32_t k, uint16_t rs = REC_SIZE)       { return uint64_t(k - 1) * rs; }
+inline size_t   record_len(uint32_t k, uint64_t file_size, uint16_t rs = REC_SIZE) {
+    uint64_t off = record_offset(k, rs);
     uint64_t left = file_size - off;
-    return left < REC_SIZE ? size_t(left) : REC_SIZE;
+    return left < rs ? size_t(left) : rs;
+}
+// Records per DATA packet so the whole datagram (7 + 8*MAX_SEGS header + data)
+// fits in one 1500-byte frame: 256 -> 5, 512 -> 2, 1024 -> 1.
+inline int recs_per_pkt(uint16_t rs) {
+    int n = int((UDP_PAYLOAD_MAX - 7 - 8 * MAX_SEGS) / rs);
+    if (n > MAX_RECS_PER_PKT) n = MAX_RECS_PER_PKT;
+    return n < 1 ? 1 : n;
 }
 inline uint32_t records_in(const std::vector<Range>& rs) {
     uint32_t n = 0;
@@ -110,6 +123,11 @@ inline std::vector<uint8_t> encode_rec_miss(const RecMiss& r) {      // 15 + 8K 
     for (auto& g : r.ranges) { w.u32(g.st); w.u32(g.end); }
     return w.take();
 }
+inline std::vector<uint8_t> encode_disconnect(uint32_t xid) {         // 5 bytes
+    Writer w;
+    w.u8(uint8_t(MsgType::DISCONNECT)); w.u32(xid);
+    return w.take();
+}
 // payload = the listed records' bytes, in descriptor order
 inline std::vector<uint8_t> encode_data(uint32_t xid, const std::vector<Range>& segs,
                                         const uint8_t* payload, size_t len) { // 7 + 8N + len
@@ -124,8 +142,15 @@ inline std::vector<uint8_t> encode_data(uint32_t xid, const std::vector<Range>& 
 // ---- Decoders: return nullopt on any malformed packet ----
 inline std::optional<MsgType> peek_type(const uint8_t* p, size_t n) {
     if (n < 5) return std::nullopt;               // every message has type + xid
-    if (p[0] < 1 || p[0] > 5) return std::nullopt;
+    if (p[0] < 1 || p[0] > MSG_TYPES) return std::nullopt;
     return MsgType(p[0]);
+}
+
+inline std::optional<uint32_t> decode_disconnect(const uint8_t* p, size_t n) {
+    if (n != 5) return std::nullopt;
+    Reader r(p, n);
+    if (r.u8() != uint8_t(MsgType::DISCONNECT)) return std::nullopt;
+    return r.u32();
 }
 
 inline std::optional<FileHdr> decode_file_hdr(const uint8_t* p, size_t n) {
@@ -195,8 +220,8 @@ inline std::optional<DataView> decode_data(const uint8_t* p, size_t n) {
 }
 
 inline const char* type_name(int t) {
-    static const char* names[] = {"?", "FILE_HDR", "FILE_HDR_ACK", "DATA", "IS_BLAST_OVER", "REC_MISS"};
-    return (t >= 1 && t <= 5) ? names[t] : "?";
+    static const char* names[] = {"?", "FILE_HDR", "FILE_HDR_ACK", "DATA", "IS_BLAST_OVER", "REC_MISS", "DISCONNECT"};
+    return (t >= 1 && t <= MSG_TYPES) ? names[t] : "?";
 }
 
 } // namespace blast
