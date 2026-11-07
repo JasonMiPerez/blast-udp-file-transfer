@@ -2,141 +2,205 @@
 
 CSc412 · Fall 2026 · Jason Perez (receiver) and Yusuf Dirwa (sender)
 
-BLAST sends a file over UDP in groups of numbered records called blasts. After
-sending a blast, the sender asks which records are missing, repairs those records,
-and advances only when the receiver reports that the entire blast is complete.
+This branch contains both C++ programs: a sender and a receiver that transfer
+files over UDP, recover missing records, overlap network and disk work, and
+record transfer results. It builds on Yusuf's sender and the team's combined
+sender/receiver FSM.
 
-## This branch
+## Build
 
-`jason-sender-ready` builds on Yusuf's `yusuf-sender` commit `499f861`. It finishes
-the sender's deadline handling, cancellation, error reporting, and measurement
-rules while preserving the shared packet format.
+Use branch `jason-full-system`. Both Macs need a C++17 compiler and Make. Apple
+Clang with the Command Line Tools works on macOS; GCC 9 or newer works on Linux.
+Python 3 is only needed for the automated tests and experiment script.
 
-The C++ sender is runnable. Automated tests provide an independent Python UDP
-peer that reconstructs the file and checks its contents. Jason's production C++
-receiver and the final performance experiments remain separate work.
-
-## Build and check
-
-Use a C++17 compiler with `std::filesystem` support (GCC 9 or newer, or a current
-Apple Clang/Clang installation), Make, and Python 3 for the integration tests.
-There are no Python packages to install.
+From the repository folder on each computer:
 
 ```sh
 make
+```
+
+This builds `bin/sender`, `bin/receiver`, and the C++ test programs. There are no
+third-party libraries or Python packages to install.
+
+## Send a file between your Macs
+
+Start with both Macs on the same Wi-Fi or Ethernet network. Find **Jason's local
+IPv4 address** in his Mac's network details, for example `192.168.1.25`.
+
+**On Jason's Mac**, start the receiver:
+
+```sh
+./bin/receiver 50000 received --listen-timeout 300000
+```
+
+It creates `received` if needed and prints `receiver listening on 50000`. The
+five-minute initial wait gives Yusuf time to start his sender. If macOS asks
+whether the receiver may accept incoming connections, allow it.
+
+**On Yusuf's Mac**, send a file:
+
+```sh
+./bin/sender JASON_IP 50000 "/path/to/file"
+```
+
+Replace `JASON_IP` with Jason's address and `/path/to/file` with the actual input
+path. Quotes allow spaces in the path. Do not use `127.0.0.1` for a different Mac;
+that address refers to the computer running the command.
+
+The completed file appears in Jason's `received` folder under its original
+basename. Both programs should report `DONE`. The receiver handles one transfer
+and then exits; start it again for another file. It refuses to overwrite an
+existing destination, so use a new output folder or move the previous result
+before sending the same basename again.
+
+For a manual integrity check, run this on the corresponding file on **each** Mac
+and compare the displayed SHA-256 values:
+
+```sh
+shasum -a 256 "/path/to/file"
+```
+
+A `setup timeout` usually means the receiver was not listening, the address or
+port was wrong, or the network/firewall prevented UDP from reaching it. Check
+those first. Some guest Wi-Fi networks prevent devices from contacting each
+other. The programs use ordinary Terminal windows; no additional server service
+needs to be installed.
+
+## Check the complete system on one Mac
+
+```sh
 make check
 ```
 
-`make check` runs the protocol/unit checks and then starts test peers automatically
-on local UDP ports. It creates and removes its own temporary input/output files.
-It checks all three record sizes, 0–40% loss in both directions, lost control
-responses, repairs spanning more than 150 ranges, malformed responses, retry
-limits, and absolute deadlines. A passing run ends with `OK`.
-
-For individual suites:
+This starts the test processes automatically and compares actual transferred
+files. The checks cover all three record sizes, loss of 0–40% in both directions,
+multiple blasts, short final records, more than 150 missing ranges, malformed
+packets, duplicate messages, timeouts, cancellation, and existing-file protection.
+The final suite runs the **real C++ sender and real C++ receiver together**.
 
 ```sh
-make test               # C++ protocol and sender unit checks
-make test-integration   # complete transfers against the Python test peer
-make test-sanitize      # address/undefined-behavior checks, then transfers
+make test               # C++ protocol, sender, and writer checks
+make test-sender        # sender against an independent test peer
+make test-receiver      # receiver against an independent test peer
+make test-system        # actual C++ sender-to-receiver transfers
+make test-sanitize      # address/undefined-behavior checks and transfer suites
 ```
 
-The Python peer keeps records in memory; these checks verify the sender, not the
-production receiver's disk buffering. The older `bin/test_receiver` is a
-header-only stub and intentionally cannot complete a transfer.
+The old `tests/test_receiver.cpp` remains a header-only development stub. It is
+not built by `make` and is not the production receiver. Use `bin/receiver`.
 
-## Send to the real receiver
+## Loss and result recording
 
-Once the production receiver is listening, run:
+The garbler deliberately drops outgoing datagrams with the selected probability.
+Apply loss at **both** endpoints for the team's experiment profile:
 
 ```sh
-./bin/sender RECEIVER_HOST 50000 data/input.bin --csv results/sender-runs.csv
+# Jason
+./bin/receiver 50000 received-run2 --loss 0.2 --seed 2 --listen-timeout 300000 --csv results/receiver.csv
+
+# Yusuf
+./bin/sender JASON_IP 50000 "/path/to/file" --loss 0.2 --seed 1 --csv results/sender.csv
 ```
 
-Replace `RECEIVER_HOST` with its address and `data/input.bin` with your input.
-Use `127.0.0.1` when both programs run on the same machine. The sender derives the
-destination basename from the input path. Keep that input unchanged during a run.
-Empty files are rejected by this protocol version.
+Seeds control independent loss streams. Timing and operating-system scheduling
+can still change the precise sequence of repairs between runs.
+
+The experiment script can also launch both real programs locally and create
+CSV results and an SVG throughput graph:
+
+```sh
+python3 scripts/benchmark.py --sizes-mib 1 --records 256 --losses 0 --repeats 1
+```
+
+See [experiment instructions](docs/experiments.md) for the full 10/15 MiB matrix,
+five repetitions, loss rates, and failure accounting. Localhost results are
+local measurements; collect the final two-machine/Linux measurements separately.
+
+## Options
 
 ```sh
 ./bin/sender --help
+./bin/receiver --help
 ```
 
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `--rec 256\|512\|1024` | 256 | Bytes per record; the last record may be shorter |
-| `--m 200..10000` | 1000 | Proposed records per blast; receiver may negotiate down |
-| `--loss p` | 0 | Probability of dropping each outgoing datagram, `0 <= p < 1` |
-| `--seed n` | 1 | Seed for the sender's loss generator |
-| `--timeout ms` | 500 | Wait before retransmitting a control request |
-| `--blast-timeout ms` | 60000 | Absolute limit covering disk wait, initial send, and repairs |
-| `--session-timeout ms` | 300000 | Absolute limit from the first header attempt |
-| `--adaptive` | off | Experimental adaptive control timeout |
-| `--csv path` | none | Append one result row, including failed attempts |
-| `--quiet` | off | Suppress progress messages; retain summary and warnings |
+| Setting | Sender | Receiver | Default |
+| --- | --- | --- | --- |
+| Record bytes | `--rec 256\|512\|1024` | Accepted from header | 256 |
+| Records per blast | `--m 200..10000` proposes M | `--m 200..10000` caps M | 1000 |
+| Outgoing drop probability | `--loss p` | `--loss p` | 0; must be below 1 |
+| Loss-generator seed | `--seed n` | `--seed n` | Sender 1, receiver 2 |
+| Control-request timeout | `--timeout ms` | — | 500 ms |
+| Absolute blast limit | `--blast-timeout ms` | `--blast-timeout ms` | 60000 ms |
+| Absolute transfer limit | `--session-timeout ms` | `--session-timeout ms` | 300000 ms |
+| Initial setup wait | — | `--listen-timeout ms` | 30000 ms |
+| Final-response replay | — | `--linger ms` | 20000 ms |
+| Listening interface | — | `--bind IPv4` | 0.0.0.0, all local IPv4 interfaces |
+| Results | `--csv path` | `--csv path` | Console summary only |
+| Less progress output | `--quiet` | `--quiet` | Off |
 
-There are 30 retransmissions after each initial control request: 31 attempts
-maximum. Progress and junk packets do not reset the absolute limits. Ctrl+C or
-SIGTERM requests cleanup and records a failed attempt if final completion has
-not already been confirmed. Exit status is 0 for confirmed transfer success,
-1 for transfer/local failure, and 2 for invalid arguments.
+The receiver can use port 0 to request an automatically assigned port; this is
+used by the tests. For two-machine transfers, choose an explicit port such as
+50000 and use the same port in the sender command.
 
-## Completion and timing
+There are 30 retransmissions after the initial header/query: 31 attempts maximum.
+The fixed baseline uses 500 ms requests and 20 seconds of receiver linger.
+Progress and unrelated packets never extend the absolute blast/session limits.
+The sender's blast limit includes disk waits, initial DATA, and repairs. The
+receiver's blast timer starts at the first valid DATA/query for that blast.
 
-The sender retains its active buffer until a matching empty `REC_MISS` confirms
-that blast. A disk thread prefetches into one other buffer: two payload buffers
-in total. Waiting for disk readiness, sending packets, and waiting for replies
-all respect the active deadlines.
+`--adaptive` is an optional sender experiment. It estimates request timeouts from
+unretransmitted setup exchanges and each blast's first query, with backoff up to
+8 seconds. Repair replies have no query-generation identifier and are not used
+for RTT samples. If you change the timeout or enable adaptive mode, configure a
+receiver linger that covers the allowed final-query retry horizon plus margin;
+the baseline 20 seconds is not a general adaptive-mode guarantee.
 
-The receiver must finish writing and closing the final output before returning
-its final empty report. The sender stops its transfer clock on receipt of that
-report, then sends three best-effort `DISCONNECT` datagrams. Lost disconnects or
-CSV warnings do not reverse confirmed file-transfer success.
+## Completion and failures
 
-Use fixed 500 ms timeouts and a 20-second receiver linger for the baseline lab
-profile. If you change the timeout or enable adaptive mode, agree on a longer
-receiver linger that covers the permitted final-query retry horizon plus margin.
-Adaptive backoff can reach 8 seconds per request; a 20-second linger is not a
-general guarantee for that configuration. Only unretransmitted setup exchanges
-and the first query of a blast supply RTT samples; repair-query replies have no
-query-generation identifier and are not sampled.
+The sender keeps the current blast available for repairs while a disk thread
+prefetches the next one. The receiver has two payload buffers and one FIFO disk
+writer. It acknowledges an intermediate blast only after reserving space for
+the next one. It confirms the final blast only after all writes and close checks
+succeed and the completed file is published.
 
-## Results
+Output is first written to an exclusive `.blast-...part` temporary file. The
+receiver publishes it with an atomic hard-link operation and removes the temporary
+name. This prevents overwriting even if another process creates the destination
+while the transfer is running. Use a local filesystem that supports hard links,
+as normal macOS and Linux filesystems do. An unsuccessful transfer retains its
+identifiable partial file and reports its location; it is not presented as a
+completed output. Completion here does not promise power-loss durability.
 
-The summary and CSV distinguish packet attempts, datagrams accepted by the OS,
-injected drops, and local send errors. A datagram counted as sent is not a claim
-that it reached the receiver. Counts include control messages and disconnects.
-An attempt interrupted before OS submission can remain in the attempt count
-without appearing in the sent/drop/error totals.
+The sender stops its transfer clock when it receives the final empty report,
+then sends three best-effort `DISCONNECT` messages. The receiver replays final
+responses during linger if needed. If all disconnects are lost, it can exit with
+`sender_confirmed=0` while the transfer itself has succeeded. The sender's result
+and final file comparison determine whether the full transfer was confirmed.
 
-`throughput_mbps` is file bytes × 8 divided by the time from the first header
-attempt through the final successful report, then divided by 1,000,000. Failed
-runs report zero throughput and retain their elapsed time and failure reason.
-Receiver linger, post-run file comparison, and sender teardown are outside that
-transfer interval.
+Exit status 0 means sender-confirmed success or receiver-local file completion,
+respectively. Status 1 means a transfer/local failure; status 2 means invalid
+arguments. Ctrl+C/SIGTERM requests cleanup. Cancellation after the receiver has
+already finalized the file does not delete that completed output.
 
-Use a new CSV filename for this branch: its columns differ from the original
-sender's output. An incompatible existing header is rejected with a warning,
-and quoted filenames are escaped. CSV files should have one writer at a time.
+CSV rows retain failed attempts, elapsed times, failure reasons, attempted/sent/
+dropped packets, and local send errors. An OS-accepted datagram is not proof of
+network delivery. Failed sender runs have zero throughput. Successful throughput
+is `file_bytes * 8 / elapsed_seconds / 1,000,000` Mbps; the interval includes setup,
+reads, transmission, repairs, and receiver finalization, and excludes later linger,
+cleanup, and external file comparison. Use separate CSV files for the sender and
+receiver and one writer per file; incompatible existing headers produce a warning.
 
-## Receiver integration contract
+## Project files
 
-Use `include/blast/protocol.h` at both endpoints. No wire fields were added.
+- `src/sender/sender.cpp`: sender, reader thread, retries, statistics.
+- `src/receiver/receiver.cpp`: receiver FSM, validation, writer thread, finalization.
+- `include/blast/protocol.h`: the shared packet encoding and decoding.
+- `include/blast/net.h`: socket helpers and outbound garbler.
+- `tests/`: independent fault tests and transfers between both C++ programs.
+- `scripts/benchmark.py`: repeated measurements, file verification, CSV, graph.
+- [Architecture and state machines](docs/architecture.md): implementation overview.
+- [Test details](tests/README.md): individual suites and what they verify.
 
-- DATA packets carry at most 5, 2, or 1 records for record sizes 256, 512, or 1024.
-- A missing report names the exact queried blast interval and lists up to 150
-  sorted, disjoint missing ranges. Recompute the first remaining ranges after
-  each repair; an empty list means that no records in the blast are missing.
-- Identical repeated headers replay the original ACK without reopening output.
-- An intermediate empty report grants permission to advance; reserve capacity
-  for the next blast before sending it. Keep completed-interval metadata so a
-  lost response can be replayed after advancing.
-- The final empty report waits for all writes, close checks, and final rename.
-- Type 6 is `DISCONNECT`. Ignore it before finalization; after finalization,
-  accept it or keep replaying the final response until linger expires.
-
-The older project-plan documents describe the project's scope. For the sender's
-current packet format, retry limits, and commands, use this README and the shared
-header. [Test details](tests/README.md) explain the automated peer and individual
-checks. [Tomorrow's checklist](docs/sender-testing.md) separates sender validation
-from the later two-program experiment.
+The implementation has been tested on macOS. The first transfer over the actual
+link between your Macs remains a deployment check. The course handout also calls
+for final Linux validation and a report with measured results and contributions.

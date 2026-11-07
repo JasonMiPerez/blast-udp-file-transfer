@@ -1,7 +1,9 @@
 # Testing plan
 
-No tests or measurements have been produced yet. Final protocol tests will run
-on Linux; macOS can be used during development.
+The automated suites now include both endpoint fault tests and real C++
+sender-to-receiver transfers. They have passed on macOS. Run them with
+`make check`; see [test commands](../tests/README.md). Final Linux validation
+and the two-machine performance measurements remain to be collected.
 
 ## Correctness
 
@@ -26,9 +28,10 @@ Follow the team's planned matrix:
 - Check every completed output file and record failed transfers.
 - Graph average throughput against packet loss rate.
 
-Choose and record the exact intermediate loss rates, blast sizes, timeout values,
-and record-size combinations before collecting results. Keep conditions
-consistent when comparing runs.
+The [experiment runner](experiments.md) implements the local matrix and generates
+CSV summaries and a throughput graph. Its default loss grid is 0%, 10%, 20%, 30%,
+and 40%, with M=1,000 and all three record sizes. Keep conditions consistent
+when comparing runs and identify local versus two-machine measurements.
 
 ## What to record
 
