@@ -46,7 +46,7 @@ struct DataView   { uint32_t xid; std::vector<Range> segs; const uint8_t* payloa
 
 // ---- Record helpers (records are numbered from 1) ----
 inline bool valid_rec_size(uint16_t rs) { return rs == 256 || rs == 512 || rs == 1024; }
-inline uint64_t num_records(uint64_t file_size, uint16_t rs = REC_SIZE) { return (file_size + rs - 1) / rs; }
+inline uint64_t num_records(uint64_t file_size, uint16_t rs = REC_SIZE) { return file_size / rs + (file_size % rs != 0); }
 inline uint64_t record_offset(uint32_t k, uint16_t rs = REC_SIZE)       { return uint64_t(k - 1) * rs; }
 inline size_t   record_len(uint32_t k, uint64_t file_size, uint16_t rs = REC_SIZE) {
     uint64_t off = record_offset(k, rs);
@@ -187,6 +187,7 @@ inline std::optional<RecMiss> decode_rec_miss(const uint8_t* p, size_t n) {
     RecMiss m; m.xid = r.u32(); m.first = r.u32(); m.last = r.u32();
     uint16_t K = r.u16();
     if (!r.good() || K > MAX_MISS_RANGES || r.remaining() != size_t(K) * 8) return std::nullopt;
+    if (m.first < 1 || m.first > m.last) return std::nullopt;
     uint32_t prev_end = 0;
     for (int i = 0; i < K; i++) {
         Range g{r.u32(), r.u32()};

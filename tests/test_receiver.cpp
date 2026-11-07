@@ -37,7 +37,9 @@ int main(int argc, char** argv) {
         ssize_t n = recvfrom(sock, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &flen);
         if (n <= 0) continue;
         auto h = decode_file_hdr(buf, size_t(n));
-        if (!h) { std::printf("ignored %zd-byte non-FILE_HDR packet\n", n); continue; }
+        if (!h || !valid_rec_size(h->rec_size) || h->m < M_MIN || h->m > M_MAX) {
+            std::printf("ignored %zd-byte invalid/non-FILE_HDR packet\n", n); continue;
+        }
 
         uint16_t m = std::min(h->m, cap_m);
         std::printf("FILE_HDR xid=%08x name=%s size=%llu rec=%u M=%u -> ACK M=%u",
@@ -45,7 +47,7 @@ int main(int argc, char** argv) {
         if (drop_acks > 0) { drop_acks--; std::printf(" (dropped)\n"); std::fflush(stdout); continue; }
         std::printf("\n"); std::fflush(stdout);
 
-        auto ack = encode_file_hdr_ack({h->xid, REC_SIZE, m});
+        auto ack = encode_file_hdr_ack({h->xid, h->rec_size, m});
         sendto(sock, ack.data(), ack.size(), 0, reinterpret_cast<sockaddr*>(&from), flen);
     }
 }
