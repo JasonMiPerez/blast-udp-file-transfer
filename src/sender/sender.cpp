@@ -50,27 +50,49 @@ struct Args {
     bool     quiet = false;
 };
 
+// Whole-string integer parse with a range check: "65736" for a 16-bit field,
+// "12abc" or "" are rejected instead of being truncated or read as 0.
+static bool parse_int(const char* s, long lo, long hi, long& out) {
+    if (!s || !*s) return false;
+    errno = 0;
+    char* end = nullptr;
+    long v = std::strtol(s, &end, 10);
+    if (errno != 0 || *end != '\0' || v < lo || v > hi) return false;
+    out = v;
+    return true;
+}
+static bool parse_prob(const char* s, double& out) {
+    if (!s || !*s) return false;
+    errno = 0;
+    char* end = nullptr;
+    double v = std::strtod(s, &end);
+    if (errno != 0 || *end != '\0' || !(v >= 0.0 && v < 1.0)) return false;
+    out = v;
+    return true;
+}
+
 static bool parse_args(int argc, char** argv, Args& a) {
     if (argc < 4) return false;
+    long v;
     a.host = argv[1];
-    a.port = uint16_t(std::atoi(argv[2]));
+    if (!parse_int(argv[2], 1, 65535, v)) return false;
+    a.port = uint16_t(v);
     a.path = argv[3];
     for (int i = 4; i < argc; i++) {
         std::string k = argv[i];
         if (k == "--adaptive") { a.adaptive = true; continue; }
         if (k == "--quiet")    { a.quiet = true; continue; }
         if (i + 1 >= argc) return false;
-        const char* v = argv[++i];
-        if      (k == "--loss")    a.loss = std::atof(v);
-        else if (k == "--seed")    a.seed = uint32_t(std::strtoul(v, nullptr, 10));
-        else if (k == "--m")       a.m    = uint16_t(std::atoi(v));
-        else if (k == "--rec")     a.rec  = uint16_t(std::atoi(v));
-        else if (k == "--timeout") a.timeout_ms = std::atoi(v);
-        else if (k == "--csv")     a.csv  = v;
+        const char* val = argv[++i];
+        if      (k == "--loss")    { if (!parse_prob(val, a.loss)) return false; }
+        else if (k == "--seed")    { if (!parse_int(val, 0, 4294967295L, v)) return false; a.seed = uint32_t(v); }
+        else if (k == "--m")       { if (!parse_int(val, M_MIN, M_MAX, v)) return false; a.m = uint16_t(v); }
+        else if (k == "--rec")     { if (!parse_int(val, 256, 1024, v) || !valid_rec_size(uint16_t(v))) return false; a.rec = uint16_t(v); }
+        else if (k == "--timeout") { if (!parse_int(val, 1, 60000, v)) return false; a.timeout_ms = int(v); }
+        else if (k == "--csv")     a.csv = val;
         else return false;
     }
-    return a.loss >= 0.0 && a.loss < 1.0 && a.m >= M_MIN && a.m <= M_MAX &&
-           valid_rec_size(a.rec) && a.timeout_ms > 0;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -93,8 +115,16 @@ class DiskReader {
     bool stop_ = false, failed_ = false;
     std::thread th_;
 
+    // Two buffers in total: the one the network thread is sending (and keeps for
+    // retransmissions until the blast is confirmed) and the one being filled here.
+    // The reader waits until the ready slot is taken before reading the next blast.
     void run() {
         for (uint64_t first = 1; first <= n_recs_; first += m_) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return q_.empty() || stop_; });
+                if (stop_) return;
+            }
             uint64_t last = std::min<uint64_t>(first + m_ - 1, n_recs_);
             BlastBuf b;
             b.first = uint32_t(first);
@@ -104,9 +134,8 @@ class DiskReader {
             b.data.resize(size_t(end - off));
             in_.seekg(std::streamoff(off));
             in_.read(reinterpret_cast<char*>(b.data.data()), std::streamsize(b.data.size()));
-            std::unique_lock<std::mutex> lk(mu_);
+            std::lock_guard<std::mutex> lk(mu_);
             if (!in_) { failed_ = true; cv_.notify_all(); return; }
-            cv_.wait(lk, [&] { return q_.size() < 2 || stop_; });   // two buffers
             if (stop_) return;
             q_.push_back(std::move(b));
             cv_.notify_all();
@@ -239,8 +268,11 @@ struct Sender {
 
         while (st == State::WAIT_REC_MISS) {
             if (Clock::now() >= blast_deadline) { st = State::FAILED; fail_reason = "blast deadline"; return; }
+            // An expired deadline is a timeout even if packets keep arriving:
+            // poll() is skipped, so irrelevant traffic cannot postpone it.
+            int wait = ms_left(deadline);
             pollfd pfd{sock, POLLIN, 0};
-            int rc = poll(&pfd, 1, ms_left(deadline));
+            int rc = wait == 0 ? 0 : poll(&pfd, 1, wait);
             if (rc < 0) {
                 if (errno == EINTR) continue;
                 std::perror("poll"); st = State::FAILED; fail_reason = "poll error"; return;
@@ -347,8 +379,9 @@ int main(int argc, char** argv) {
 
     uint8_t buf[MAX_DGRAM];
     while (s.st == State::WAIT_HDR_ACK) {
-        pollfd pfd{s.sock, POLLIN, 0};
-        int rc = poll(&pfd, 1, ms_left(deadline));
+        int wait = ms_left(deadline);                    // expired deadline = timeout,
+        pollfd pfd{s.sock, POLLIN, 0};                   // even with packets waiting
+        int rc = wait == 0 ? 0 : poll(&pfd, 1, wait);
         if (rc < 0) { if (errno == EINTR) continue; std::perror("poll"); s.st = State::FAILED; s.fail_reason = "poll error"; break; }
 
         if (rc == 0) {                                   // event: timeout
