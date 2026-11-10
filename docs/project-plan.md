@@ -26,13 +26,16 @@ the team's October 17, 2026 plan and the CSc412 BLAST assignment.
 3. **Check for missing records.** Send `IS_BLAST_OVER` with the blast's first and
    last record numbers. The receiver answers with `REC_MISS`, listing missing
    records. Resend the missing records and repeat until the list is empty.
-4. **Finish.** An empty missing-record list for the last blast completes the data
-   transfer. The receiver lingers briefly so it can answer a repeated final
-   `IS_BLAST_OVER` if the previous response was lost.
+4. **Finish.** After all writes, close checks, and final file publication, the
+   receiver returns an empty missing-record list for the last blast. The sender
+   accepts that confirmation and sends three best-effort DISCONNECT copies.
+   The receiver also lingers so it can answer a repeated final query.
 
-The sender needs timeouts and retransmissions for `FILE_HDR` and
-`IS_BLAST_OVER`. Exact timeout values, retry limits, packet layouts, and the
-receiver's linger interval still need to be decided and documented.
+The implemented baseline uses 500 ms control timeouts, 30 retransmissions after
+the initial request, a 60-second whole-blast limit, a 300-second transfer limit,
+and 20 seconds of receiver linger. `include/blast/protocol.h` defines the compact
+wire format, including at most 150 missing ranges per repair reply. See the
+[architecture](architecture.md) and [README](../README.md) for current behavior.
 
 ## Team design choices
 

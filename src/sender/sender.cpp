@@ -1,471 +1,553 @@
-// sender.cpp -- BLAST file sender
-//
-// States: IDLE -> WAIT_HDR_ACK -> (SEND_BLAST -> WAIT_REC_MISS)* -> DONE
-//   1. Setup:      send FILE_HDR, wait for FILE_HDR_ACK (timeout + retransmit).
-//   2. Blasts:     send records [M_st, M_fin] as DATA packets, then IS_BLAST_OVER.
-//                  REC_MISS lists the missing records; resend them and ask again
-//                  until REC_MISS is empty (timeout + retransmit IS_BLAST_OVER).
-//   3. Disconnect: after the last blast is complete, send DISCONNECT.
-//
-// A disk-reader thread fills the next blast's buffer while the current blast is
-// on the network (two buffers), so disk reads and network sends overlap.
-//
-// Usage: ./sender <host> <port> <file> [options]
-//   --rec 256|512|1024   record size in bytes             (default 256)
-//   --m M                blast size in records, 200-10000  (default 1000)
-//   --loss p             garbler drop probability 0..1     (default 0)
-//   --seed s             garbler random seed               (default 1)
-//   --timeout ms         control-message timeout           (default 500)
-//   --adaptive           adapt the IS_BLAST_OVER timeout to measured round-trip time
-//   --csv path           append one line of results to a CSV file
-//   --quiet              print only the summary
+// BLAST sender: setup, buffered blasts, bounded repairs, and best-effort teardown.
 #include "blast/net.h"
-#include <algorithm>
-#include <cerrno>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 
 using namespace blast;
 namespace fs = std::filesystem;
+using Milliseconds = std::chrono::milliseconds;
 
-enum class State { IDLE, WAIT_HDR_ACK, SEND_BLAST, WAIT_REC_MISS, DONE, FAILED };
+static volatile std::sig_atomic_t stop_requested = 0;
+static void on_signal(int) { stop_requested = 1; }
+static bool cancelled() { return stop_requested != 0; }
+
+enum class State { PREPARE, WAIT_HEADER_ACK, WAIT_BUFFER, SEND_BATCH,
+                   WAIT_REPORT, DISCONNECT, DONE, FAILED };
 
 struct Args {
     std::string host, path, csv;
-    uint16_t port = 50000;
-    double   loss = 0.0;
+    uint16_t port = 50000, m = M_DEFAULT, rec = REC_SIZE;
+    double loss = 0;
     uint32_t seed = 1;
-    uint16_t m    = M_DEFAULT;
-    uint16_t rec  = REC_SIZE;
-    int      timeout_ms = TIMEOUT_MS;
-    bool     adaptive = false;
-    bool     quiet = false;
+    int timeout_ms = TIMEOUT_MS;
+    int blast_timeout_ms = BLAST_DEADLINE_MS;
+    int session_timeout_ms = 300000;
+    bool adaptive = false, quiet = false;
 };
 
-// Whole-string integer parse with a range check: "65736" for a 16-bit field,
-// "12abc" or "" are rejected instead of being truncated or read as 0.
-static bool parse_int(const char* s, long lo, long hi, long& out) {
-    if (!s || !*s) return false;
+static bool parse_int(const char* text, long low, long high, long& out) {
+    if (!text || !*text) return false;
     errno = 0;
     char* end = nullptr;
-    long v = std::strtol(s, &end, 10);
-    if (errno != 0 || *end != '\0' || v < lo || v > hi) return false;
-    out = v;
-    return true;
-}
-static bool parse_prob(const char* s, double& out) {
-    if (!s || !*s) return false;
-    errno = 0;
-    char* end = nullptr;
-    double v = std::strtod(s, &end);
-    if (errno != 0 || *end != '\0' || !(v >= 0.0 && v < 1.0)) return false;
-    out = v;
+    long value = std::strtol(text, &end, 10);
+    if (errno || end == text || *end || value < low || value > high) return false;
+    out = value;
     return true;
 }
 
 static bool parse_args(int argc, char** argv, Args& a) {
     if (argc < 4) return false;
-    long v;
+    long value;
     a.host = argv[1];
-    if (!parse_int(argv[2], 1, 65535, v)) return false;
-    a.port = uint16_t(v);
+    if (!parse_int(argv[2], 1, 65535, value)) return false;
+    a.port = uint16_t(value);
     a.path = argv[3];
-    for (int i = 4; i < argc; i++) {
-        std::string k = argv[i];
-        if (k == "--adaptive") { a.adaptive = true; continue; }
-        if (k == "--quiet")    { a.quiet = true; continue; }
-        if (i + 1 >= argc) return false;
-        const char* val = argv[++i];
-        if      (k == "--loss")    { if (!parse_prob(val, a.loss)) return false; }
-        else if (k == "--seed")    { if (!parse_int(val, 0, 4294967295L, v)) return false; a.seed = uint32_t(v); }
-        else if (k == "--m")       { if (!parse_int(val, M_MIN, M_MAX, v)) return false; a.m = uint16_t(v); }
-        else if (k == "--rec")     { if (!parse_int(val, 256, 1024, v) || !valid_rec_size(uint16_t(v))) return false; a.rec = uint16_t(v); }
-        else if (k == "--timeout") { if (!parse_int(val, 1, 60000, v)) return false; a.timeout_ms = int(v); }
-        else if (k == "--csv")     a.csv = val;
-        else return false;
+    for (int i = 4; i < argc; ++i) {
+        std::string key = argv[i];
+        if (key == "--adaptive") { a.adaptive = true; continue; }
+        if (key == "--quiet") { a.quiet = true; continue; }
+        if (++i == argc) return false;
+        const char* text = argv[i];
+        if (key == "--csv") a.csv = text;
+        else if (key == "--loss") {
+            errno = 0;
+            char* end = nullptr;
+            a.loss = std::strtod(text, &end);
+            if (errno || end == text || *end || !(a.loss >= 0 && a.loss < 1)) return false;
+        } else if (key == "--seed") {
+            if (!parse_int(text, 0, 4294967295L, value)) return false;
+            a.seed = uint32_t(value);
+        } else if (key == "--m") {
+            if (!parse_int(text, M_MIN, M_MAX, value)) return false;
+            a.m = uint16_t(value);
+        } else if (key == "--rec") {
+            if (!parse_int(text, 256, 1024, value) || !valid_rec_size(uint16_t(value))) return false;
+            a.rec = uint16_t(value);
+        } else if (key == "--timeout") {
+            if (!parse_int(text, 1, 60000, value)) return false;
+            a.timeout_ms = int(value);
+        } else if (key == "--blast-timeout" || key == "--session-timeout") {
+            if (!parse_int(text, 1, 3600000, value)) return false;
+            (key == "--blast-timeout" ? a.blast_timeout_ms : a.session_timeout_ms) = int(value);
+        } else return false;
     }
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// Disk reader thread: reads blast after blast into a queue of at most two
-// buffers. The network loop takes one, sends it, and gives the slot back.
-// ---------------------------------------------------------------------------
+static void usage(const char* program) {
+    std::printf("usage: %s <host> <port> <file> [options]\n"
+        "  --rec 256|512|1024   record bytes (default 256)\n"
+        "  --m 200..10000      records per blast (default 1000)\n"
+        "  --loss p            outgoing drop probability, 0 <= p < 1\n"
+        "  --seed n            garbler seed (default 1)\n"
+        "  --timeout ms        control timeout (default 500)\n"
+        "  --blast-timeout ms  absolute per-blast limit (default 60000)\n"
+        "  --session-timeout ms absolute transfer limit (default 300000)\n"
+        "  --adaptive          experimental adaptive control timeout\n"
+        "  --csv path          append results to CSV\n"
+        "  --quiet             print only summary and warnings\n", program);
+}
+
 struct BlastBuf {
-    uint32_t first = 0, last = 0;      // record numbers held, inclusive
-    std::vector<uint8_t> data;         // bytes of records first..last
+    uint32_t first = 0, last = 0;
+    std::vector<uint8_t> data;
 };
 
 class DiskReader {
-    std::ifstream in_;
-    uint64_t file_size_, n_recs_;
-    uint16_t rs_;
-    uint32_t m_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<BlastBuf> q_;
-    bool stop_ = false, failed_ = false;
-    std::thread th_;
+    std::ifstream input_;
+    uint64_t size_, records_;
+    uint16_t rec_, m_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<BlastBuf> ready_;
+    bool stopping_ = false, done_ = false;
+    std::string error_;
+    std::thread worker_;
 
-    // Two buffers in total: the one the network thread is sending (and keeps for
-    // retransmissions until the blast is confirmed) and the one being filled here.
-    // The reader waits until the ready slot is taken before reading the next blast.
     void run() {
-        for (uint64_t first = 1; first <= n_recs_; first += m_) {
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return q_.empty() || stop_; });
-                if (stop_) return;
+        try {
+            for (uint64_t first = 1; first <= records_; first += m_) {
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    changed_.wait(lock, [&] { return ready_.empty() || stopping_; });
+                    if (stopping_) return;
+                }
+                // One ready/filling slot plus the network's retained buffer.
+                BlastBuf b;
+                b.first = uint32_t(first);
+                b.last = uint32_t(std::min(first + m_ - 1, records_));
+                uint64_t offset = record_offset(b.first, rec_);
+                uint64_t end = std::min(record_offset(b.last, rec_) + rec_, size_);
+                b.data.resize(size_t(end - offset));
+                input_.seekg(std::streamoff(offset));
+                input_.read(reinterpret_cast<char*>(b.data.data()), std::streamsize(b.data.size()));
+                if (!input_) throw std::runtime_error("disk read error (input may have changed)");
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (stopping_) return;
+                ready_.push_back(std::move(b));
+                changed_.notify_all();
             }
-            uint64_t last = std::min<uint64_t>(first + m_ - 1, n_recs_);
-            BlastBuf b;
-            b.first = uint32_t(first);
-            b.last  = uint32_t(last);
-            uint64_t off = record_offset(b.first, rs_);
-            uint64_t end = std::min<uint64_t>(record_offset(b.last, rs_) + rs_, file_size_);
-            b.data.resize(size_t(end - off));
-            in_.seekg(std::streamoff(off));
-            in_.read(reinterpret_cast<char*>(b.data.data()), std::streamsize(b.data.size()));
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!in_) { failed_ = true; cv_.notify_all(); return; }
-            if (stop_) return;
-            q_.push_back(std::move(b));
-            cv_.notify_all();
+            std::lock_guard<std::mutex> lock(mutex_);
+            done_ = true;
+            changed_.notify_all();
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            error_ = e.what();
+            changed_.notify_all();
         }
     }
 
 public:
-    DiskReader(const std::string& path, uint64_t size, uint16_t rs, uint32_t m)
-        : in_(path, std::ios::binary), file_size_(size), n_recs_(num_records(size, rs)), rs_(rs), m_(m) {}
-    bool open() const { return bool(in_); }
-    void start() { th_ = std::thread([this] { run(); }); }
-    // Blocks until the next blast is read. Returns false on a read error.
-    bool next(BlastBuf& out) {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return !q_.empty() || failed_; });
-        if (q_.empty()) return false;
-        out = std::move(q_.front());
-        q_.pop_front();
-        cv_.notify_all();
+    DiskReader(const std::string& path, uint64_t size, uint16_t rec, uint16_t m)
+        : input_(path, std::ios::binary), size_(size), records_(num_records(size, rec)), rec_(rec), m_(m) {}
+    bool open() const { return bool(input_); }
+    void start() { worker_ = std::thread([this] { run(); }); }
+    std::string error() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return error_;
+    }
+    bool next(BlastBuf& out, Clock::time_point deadline) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            if (cancelled() || Clock::now() >= deadline || stopping_ || !error_.empty()) return false;
+            if (!ready_.empty()) {
+                out = std::move(ready_.front());
+                ready_.pop_front();
+                changed_.notify_all();
+                return true;
+            }
+            if (done_) return false;
+            changed_.wait_until(lock, std::min(deadline, Clock::now() + Milliseconds(50)),
+                [&] { return stopping_ || !error_.empty() || !ready_.empty() || done_; });
+        }
+    }
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        changed_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+    ~DiskReader() { stop(); }
+};
+
+struct Stats {
+    uint64_t data_pkts_first = 0, data_pkts_retx = 0, recs_retx = 0;
+    uint64_t repair_rounds = 0, blasts = 0, timeouts = 0, ibo_sent = 0;
+};
+
+struct Sender {
+    State state = State::PREPARE;
+    int sock = -1;
+    sockaddr_in peer{};
+    Garbler& garbler;
+    const Args& args;
+    std::unique_ptr<DiskReader> reader;
+    Stats stats;
+    uint32_t xid = 0;
+    uint64_t file_size = 0, records = 0;
+    uint16_t rec = REC_SIZE, m = 0;
+    std::string name, failure_reason, teardown_warning;
+    Clock::time_point started_at{}, finished_at{}, session_deadline{}, blast_deadline{};
+    bool started = false, blast_active = false;
+    double srtt = 0, rttvar = 0;
+    bool have_rtt = false;
+    int timeout_ms;
+
+    Sender(const Args& a, Garbler& g) : garbler(g), args(a), rec(a.rec), timeout_ms(a.timeout_ms) {}
+    ~Sender() { reader.reset(); if (sock >= 0) close(sock); }
+
+    bool fail(const std::string& reason) {
+        if (state != State::FAILED) {
+            failure_reason = reason;
+            finished_at = Clock::now();
+            state = State::FAILED;
+        }
+        return false;
+    }
+    Clock::time_point active_deadline() const {
+        return blast_active ? std::min(session_deadline, blast_deadline) : session_deadline;
+    }
+    bool guard() {
+        if (state == State::FAILED) return false;
+        if (cancelled()) return fail("cancelled");
+        if (reader) {
+            auto error = reader->error();
+            if (!error.empty()) return fail(error);
+        }
+        auto now = Clock::now();
+        if (now >= session_deadline) return fail("session deadline");
+        if (blast_active && now >= blast_deadline) return fail("blast deadline");
         return true;
     }
-    ~DiskReader() {
-        { std::lock_guard<std::mutex> lk(mu_); stop_ = true; }
-        cv_.notify_all();
-        if (th_.joinable()) th_.join();
-    }
-};
-
-// ---------------------------------------------------------------------------
-// Statistics
-// ---------------------------------------------------------------------------
-struct Stats {
-    uint64_t data_pkts_first = 0;   // DATA packets in the first pass of each blast
-    uint64_t data_pkts_retx  = 0;   // DATA packets resending missing records
-    uint64_t recs_retx       = 0;   // records resent
-    uint64_t repair_rounds   = 0;   // REC_MISS replies with a non-empty list
-    uint64_t blasts          = 0;
-    uint64_t timeouts        = 0;
-    uint64_t ibo_sent        = 0;
-};
-
-// ---------------------------------------------------------------------------
-// Sender
-// ---------------------------------------------------------------------------
-struct Sender {
-    State       st = State::IDLE;
-    uint32_t    xid = 0;
-    uint64_t    file_size = 0;
-    uint64_t    n_recs = 0;
-    uint16_t    rs = REC_SIZE;
-    uint16_t    m = 0;               // accepted blast size
-    uint32_t    M_st = 0, M_fin = 0;
-    int         retry = 0;
-    std::string fail_reason;
-
-    int         sock = -1;
-    sockaddr_in peer{};
-    Garbler*    g = nullptr;
-    Stats       stats;
-
-    // Round-trip estimate for --adaptive (RFC 6298 style, Karn's rule)
-    bool   adaptive = false;
-    int    timeout_ms = TIMEOUT_MS;
-    double srtt = 0, rttvar = 0;
-    bool   have_rtt = false;
-
+    int rto() const { return std::clamp(int(std::ceil(srtt + 4 * rttvar)), 50, 2000); }
     void rtt_sample(double ms) {
-        if (!adaptive) return;
+        if (!args.adaptive) return;
         if (!have_rtt) { srtt = ms; rttvar = ms / 2; have_rtt = true; }
         else {
-            rttvar = 0.75 * rttvar + 0.25 * std::fabs(srtt - ms);
-            srtt   = 0.875 * srtt + 0.125 * ms;
+            rttvar = .75 * rttvar + .25 * std::fabs(srtt - ms);
+            srtt = .875 * srtt + .125 * ms;
         }
         timeout_ms = rto();
     }
-    int rto() const { return std::clamp(int(std::ceil(srtt + 4 * rttvar)), 50, 2000); }
-
-    bool send(const std::vector<uint8_t>& msg) { return send_with_loss(sock, peer, msg, *g); }
-
-    // Pack the given record ranges into DATA packets: at most recs_per_pkt(rs)
-    // records and MAX_SEGS segments per packet; a range may be split across packets.
-    uint64_t send_ranges(const BlastBuf& b, const std::vector<Range>& ranges) {
-        const int rpp = recs_per_pkt(rs);
-        std::vector<Range> segs;
-        std::vector<uint8_t> payload;
-        int count = 0;
-        uint64_t pkts = 0;
-        auto flush = [&] {
-            if (segs.empty()) return;
-            send(encode_data(xid, segs, payload.data(), payload.size()));
-            pkts++;
-            segs.clear(); payload.clear(); count = 0;
-        };
-        for (const Range& r : ranges) {
-            uint32_t k = r.st;
-            while (k <= r.end) {
-                uint32_t take = std::min<uint32_t>(uint32_t(rpp - count), r.end - k + 1);
-                segs.push_back({k, k + take - 1});
-                for (uint32_t j = k; j < k + take; j++) {
-                    const uint8_t* p = b.data.data() + size_t(j - b.first) * rs;
-                    payload.insert(payload.end(), p, p + record_len(j, file_size, rs));
-                }
-                count += int(take);
-                k += take;
-                if (count == rpp || int(segs.size()) == MAX_SEGS) flush();
-            }
-        }
-        flush();
-        return pkts;
+    bool send(const std::vector<uint8_t>& packet) {
+        if (!guard()) return false;
+        auto result = send_with_loss_until(sock, peer, packet, garbler, active_deadline(), cancelled);
+        if (result == SendResult::SENT || result == SendResult::DROPPED) return true;
+        if (result == SendResult::ERROR) return fail("sendto: " + std::string(std::strerror(errno)));
+        if (!guard()) return false;
+        return fail("send deadline");
     }
 
-    // One blast: first pass, then IS_BLAST_OVER / REC_MISS repair rounds.
-    void run_blast(const BlastBuf& b, uint8_t* buf) {
-        M_st = b.first; M_fin = b.last;
-        st = State::SEND_BLAST;
-        stats.blasts++;
-        stats.data_pkts_first += send_ranges(b, {{M_st, M_fin}});
-
-        auto ibo = encode_is_blast_over({xid, M_st, M_fin});
-        auto blast_deadline = Clock::now() + std::chrono::milliseconds(BLAST_DEADLINE_MS);
-        auto ask = [&] {
-            send(ibo);
-            stats.ibo_sent++;
-            st = State::WAIT_REC_MISS;
-            return Clock::now();
-        };
-        retry = 0;
-        auto asked_at = ask();
-        auto deadline = asked_at + std::chrono::milliseconds(timeout_ms);
-
-        while (st == State::WAIT_REC_MISS) {
-            if (Clock::now() >= blast_deadline) { st = State::FAILED; fail_reason = "blast deadline"; return; }
-            // An expired deadline is a timeout even if packets keep arriving:
-            // poll() is skipped, so irrelevant traffic cannot postpone it.
-            int wait = ms_left(deadline);
+    enum class Reply { PACKET, TIMEOUT, FAILED };
+    Reply wait_reply(Clock::time_point request_deadline, uint8_t* bytes, size_t& length) {
+        for (;;) {
+            if (!guard()) return Reply::FAILED;
+            if (Clock::now() >= request_deadline) return Reply::TIMEOUT;
+            auto deadline = std::min(request_deadline, active_deadline());
             pollfd pfd{sock, POLLIN, 0};
-            int rc = wait == 0 ? 0 : poll(&pfd, 1, wait);
+            int rc = poll(&pfd, 1, std::min(ms_left(deadline), 50));
             if (rc < 0) {
                 if (errno == EINTR) continue;
-                std::perror("poll"); st = State::FAILED; fail_reason = "poll error"; return;
+                fail("poll: " + std::string(std::strerror(errno)));
+                return Reply::FAILED;
             }
-            if (rc == 0) {                                   // event: timeout
-                stats.timeouts++;
-                if (retry == MAX_RETRIES) { st = State::FAILED; fail_reason = "no REC_MISS reply"; return; }
-                retry++;
-                if (adaptive && have_rtt)                        // back off, but only up to 4x the
-                    timeout_ms = std::min(timeout_ms * 2, 4 * rto());   // estimate: losses here are
-                                                                        // random, not congestion
-                asked_at = ask();
-                deadline = asked_at + std::chrono::milliseconds(timeout_ms);
+            if (!guard()) return Reply::FAILED;
+            if (Clock::now() >= request_deadline) return Reply::TIMEOUT;
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                fail("socket poll error");
+                return Reply::FAILED;
+            }
+            if (!(pfd.revents & POLLIN)) continue;
+            sockaddr_in from{};
+            iovec data{bytes, MAX_DGRAM};
+            msghdr message{};
+            message.msg_name = &from;
+            message.msg_namelen = sizeof(from);
+            message.msg_iov = &data;
+            message.msg_iovlen = 1;
+            ssize_t n = recvmsg(sock, &message, MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                fail("recvmsg: " + std::string(std::strerror(errno)));
+                return Reply::FAILED;
+            }
+            if (!guard()) return Reply::FAILED;
+            if (Clock::now() >= request_deadline) return Reply::TIMEOUT;
+            if (message.msg_flags & MSG_TRUNC || n > ssize_t(UDP_PAYLOAD_MAX) || !same_peer(from, peer)) continue;
+            length = size_t(n);
+            return Reply::PACKET;
+        }
+    }
+
+    bool setup() {
+        auto header = encode_file_hdr({xid, file_size, rec, args.m, name});
+        started_at = Clock::now();
+        started = true;
+        session_deadline = started_at + Milliseconds(args.session_timeout_ms);
+        if (!send(header)) return false;
+        state = State::WAIT_HEADER_ACK;
+        int retry = 0;
+        auto sent_at = Clock::now();
+        auto deadline = sent_at + Milliseconds(args.timeout_ms);
+        uint8_t bytes[MAX_DGRAM];
+        for (;;) {
+            size_t length = 0;
+            auto event = wait_reply(deadline, bytes, length);
+            if (event == Reply::FAILED) return false;
+            if (event == Reply::TIMEOUT) {
+                ++stats.timeouts;
+                if (retry == MAX_RETRIES) return fail("setup timeout");
+                ++retry;
+                if (!send(header)) return false;
+                sent_at = Clock::now();
+                deadline = sent_at + Milliseconds(args.timeout_ms);
                 continue;
             }
-
-            sockaddr_in from{};
-            socklen_t flen = sizeof(from);
-            ssize_t n = recvfrom(sock, buf, MAX_DGRAM, 0, reinterpret_cast<sockaddr*>(&from), &flen);
-            if (n <= 0 || !same_peer(from, peer)) continue;
-            auto rm = decode_rec_miss(buf, size_t(n));          // event: REC_MISS?
-            if (!rm || rm->xid != xid || rm->first != M_st || rm->last != M_fin) continue;   // stale/other
-
-            if (retry == 0)                                     // Karn: only unambiguous samples
-                rtt_sample(std::chrono::duration<double, std::milli>(Clock::now() - asked_at).count());
-            else if (adaptive && have_rtt)
-                timeout_ms = rto();                             // a reply arrived: undo the backoff
-
-            if (rm->ranges.empty()) { st = State::SEND_BLAST; return; }   // blast complete
-
-            stats.repair_rounds++;
-            stats.recs_retx += records_in(rm->ranges);
-            st = State::SEND_BLAST;
-            stats.data_pkts_retx += send_ranges(b, rm->ranges);
-            retry = 0;
-            asked_at = ask();
-            deadline = asked_at + std::chrono::milliseconds(timeout_ms);
+            auto ack = decode_file_hdr_ack(bytes, length);
+            if (!ack || ack->xid != xid || ack->rec_size != rec || ack->m < M_MIN || ack->m > args.m) continue;
+            if (retry == 0) rtt_sample(std::chrono::duration<double, std::milli>(Clock::now() - sent_at).count());
+            m = ack->m;
+            state = State::WAIT_BUFFER;
+            blast_active = true;
+            blast_deadline = Clock::now() + Milliseconds(args.blast_timeout_ms);
+            return true;
         }
+    }
+
+    bool send_ranges(const BlastBuf& b, const std::vector<Range>& ranges, bool repair) {
+        state = State::SEND_BATCH;
+        const int cap = recs_per_pkt(rec);
+        std::vector<Range> segments;
+        std::vector<uint8_t> payload;
+        int count = 0;
+        auto flush = [&] {
+            if (segments.empty()) return true;
+            if (!send(encode_data(xid, segments, payload.data(), payload.size()))) return false;
+            if (repair) { ++stats.data_pkts_retx; stats.recs_retx += count; }
+            else ++stats.data_pkts_first;
+            segments.clear(); payload.clear(); count = 0;
+            return true;
+        };
+        for (const auto& range : ranges) {
+            // The cursor may advance one past UINT32_MAX after the final record.
+            uint64_t cursor = range.st;
+            while (cursor <= range.end) {
+                if (!guard()) return false;
+                uint64_t take = std::min<uint64_t>(cap - count, uint64_t(range.end) - cursor + 1);
+                segments.push_back({uint32_t(cursor), uint32_t(cursor + take - 1)});
+                for (uint64_t record = cursor; record < cursor + take; ++record) {
+                    size_t offset = size_t(record - b.first) * rec;
+                    size_t size = record_len(uint32_t(record), file_size, rec);
+                    if (offset > b.data.size() || size > b.data.size() - offset) return fail("invalid buffer interval");
+                    const uint8_t* p = b.data.data() + offset;
+                    payload.insert(payload.end(), p, p + size);
+                }
+                cursor += take;
+                count += int(take);
+                if (count == cap || segments.size() == MAX_SEGS) if (!flush()) return false;
+            }
+        }
+        return flush();
+    }
+
+    bool run_blast(const BlastBuf& b) {
+        ++stats.blasts;
+        if (!send_ranges(b, {{b.first, b.last}}, false)) return false;
+        auto query = encode_is_blast_over({xid, b.first, b.last});
+        auto ask = [&] {
+            if (!send(query)) return false;
+            ++stats.ibo_sent;
+            state = State::WAIT_REPORT;
+            return true;
+        };
+        if (!ask()) return false;
+        int retry = 0;
+        bool first_query = true;
+        auto asked_at = Clock::now();
+        auto deadline = asked_at + Milliseconds(timeout_ms);
+        uint8_t bytes[MAX_DGRAM];
+        for (;;) {
+            size_t length = 0;
+            auto event = wait_reply(deadline, bytes, length);
+            if (event == Reply::FAILED) return false;
+            if (event == Reply::TIMEOUT) {
+                ++stats.timeouts;
+                if (retry == MAX_RETRIES) return fail("no REC_MISS reply");
+                ++retry;
+                if (args.adaptive && have_rtt) timeout_ms = std::min(timeout_ms * 2, 4 * rto());
+                if (!ask()) return false;
+                asked_at = Clock::now();
+                deadline = asked_at + Milliseconds(timeout_ms);
+                continue;
+            }
+            auto report = decode_rec_miss(bytes, length);
+            if (!report || report->xid != xid || report->first != b.first || report->last != b.last) continue;
+            // Repair queries share the same wire identity; their replies cannot
+            // provide an unambiguous RTT sample. Sample only the first query.
+            if (first_query && retry == 0)
+                rtt_sample(std::chrono::duration<double, std::milli>(Clock::now() - asked_at).count());
+            else if (args.adaptive && have_rtt) timeout_ms = rto();
+            if (report->ranges.empty()) {
+                if (b.last == records) {
+                    finished_at = Clock::now();
+                    blast_active = false;
+                    state = State::DISCONNECT;
+                } else {
+                    state = State::WAIT_BUFFER;
+                    blast_deadline = Clock::now() + Milliseconds(args.blast_timeout_ms);
+                }
+                return true;
+            }
+            ++stats.repair_rounds;
+            first_query = false;
+            if (!send_ranges(b, report->ranges, true)) return false;
+            retry = 0;
+            if (!ask()) return false;
+            asked_at = Clock::now();
+            deadline = asked_at + Milliseconds(timeout_ms);
+        }
+    }
+
+    bool run() {
+        name = fs::path(args.path).filename().string();
+        std::error_code ec;
+        if (!fs::is_regular_file(args.path, ec) || ec) return fail("input is not a regular file");
+        file_size = fs::file_size(args.path, ec);
+        if (ec || file_size == 0) return fail("cannot use an empty or unreadable input");
+        records = num_records(file_size, rec);
+        if (records > UINT32_MAX) return fail("file too large for 32-bit record numbers");
+        if (name.empty() || name.size() > 255 || name.find('\\') != std::string::npos) return fail("bad destination basename");
+        if (!resolve(args.host.c_str(), args.port, peer)) return fail("cannot resolve host");
+        sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock < 0) return fail("socket: " + std::string(std::strerror(errno)));
+        set_socket_buffers(sock, !args.quiet);
+        xid = std::random_device{}();
+        if (!setup()) return false;
+        if (!args.quiet)
+            std::printf("setup OK: xid=%08x file=%s size=%llu records=%llu rec=%u M=%u rec/pkt=%d\n",
+                xid, name.c_str(), (unsigned long long)file_size, (unsigned long long)records, rec, m, recs_per_pkt(rec));
+        reader = std::make_unique<DiskReader>(args.path, file_size, rec, m);
+        if (!reader->open()) return fail("cannot open input file");
+        reader->start();
+        for (uint64_t first = 1; first <= records; first += m) {
+            if (!guard()) return false;
+            BlastBuf b;
+            if (!reader->next(b, active_deadline())) {
+                if (!guard()) return false;
+                return fail("disk reader ended before the next blast");
+            }
+            if (b.first != first || b.last != std::min(first + m - 1, records)) return fail("unexpected disk buffer interval");
+            if (!run_blast(b)) return false;
+            if (!args.quiet) std::printf("blast [%u,%u] complete\n", b.first, b.last);
+            // b stays alive until a matching empty report; its next iteration
+            // starts only after the reader has been allowed to reuse this slot.
+            if (state == State::DISCONNECT) return true;
+        }
+        return fail("transfer ended without final confirmation");
+    }
+
+    void cleanup() {
+        if (state == State::DISCONNECT) {
+            auto packet = encode_disconnect(xid);
+            auto deadline = Clock::now() + Milliseconds(500);
+            for (int i = 0; i < 3; ++i) {
+                auto result = send_with_loss_until(sock, peer, packet, garbler, deadline, cancelled);
+                if (result != SendResult::SENT && result != SendResult::DROPPED)
+                    teardown_warning = "DISCONNECT could not be sent; receiver must finish through linger";
+            }
+            state = State::DONE;
+        }
+        reader.reset();
+    }
+    double elapsed() const {
+        return started ? std::chrono::duration<double>(finished_at - started_at).count() : 0;
     }
 };
 
-static void append_csv(const std::string& path, const Args& a, const Sender& s,
-                       const std::string& name, double elapsed_s, double mbps) {
-    bool fresh = !fs::exists(path);
-    std::FILE* f = std::fopen(path.c_str(), "a");
-    if (!f) { std::perror("csv"); return; }
-    if (fresh)
-        std::fprintf(f, "file,size_bytes,rec_size,m,loss,seed,timeout_ms,adaptive,result,elapsed_s,"
-                        "throughput_mbps,data_pkts_first,data_pkts_retx,recs_retx,repair_rounds,"
-                        "ibo_sent,timeouts,pkts_sent,pkts_dropped\n");
-    uint64_t sent = 0, dropped = 0;
-    for (int t = 1; t <= MSG_TYPES; t++) { sent += s.g->attempts[t]; dropped += s.g->drops[t]; }
-    std::fprintf(f, "%s,%llu,%u,%u,%.3f,%u,%d,%d,%s,%.4f,%.3f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
-                 name.c_str(), (unsigned long long)s.file_size, s.rs, s.m, a.loss, a.seed, a.timeout_ms,
-                 a.adaptive ? 1 : 0, s.st == State::DONE ? "ok" : "failed", elapsed_s, mbps,
-                 (unsigned long long)s.stats.data_pkts_first, (unsigned long long)s.stats.data_pkts_retx,
-                 (unsigned long long)s.stats.recs_retx, (unsigned long long)s.stats.repair_rounds,
-                 (unsigned long long)s.stats.ibo_sent, (unsigned long long)s.stats.timeouts,
-                 (unsigned long long)sent, (unsigned long long)dropped);
-    std::fclose(f);
+static uint64_t total(const std::array<uint64_t, MSG_TYPES + 1>& counts) {
+    uint64_t sum = 0;
+    for (int t = 1; t <= MSG_TYPES; ++t) sum += counts[t];
+    return sum;
+}
+static std::string csv_field(const std::string& text) {
+    std::string quoted = "\"";
+    for (char c : text) { if (c == '"') quoted += '"'; quoted += c; }
+    return quoted + '"';
+}
+static bool append_csv(const std::string& path, const Args& a, const Sender& s, double mbps) {
+    const std::string header = "file,size_bytes,rec_size,m,loss,seed,timeout_ms,adaptive,result,elapsed_s,"
+        "throughput_mbps,data_pkts_first,data_pkts_retx,recs_retx,repair_rounds,ibo_sent,timeouts,"
+        "pkts_attempted,pkts_sent,pkts_dropped,local_send_errors,failure_reason,teardown_warning,"
+        "blast_timeout_ms,session_timeout_ms";
+    std::ifstream previous(path);
+    std::string first_line;
+    if (previous && std::getline(previous, first_line) && !first_line.empty() && first_line != header) {
+        std::fprintf(stderr, "warning: CSV header differs; use a new results file: %s\n", path.c_str());
+        return false;
+    }
+    std::FILE* file = std::fopen(path.c_str(), "a");
+    if (!file) { std::perror("warning: CSV open"); return false; }
+    bool ok = !first_line.empty() || std::fprintf(file, "%s\n", header.c_str()) >= 0;
+    int count = std::fprintf(file,
+        "%s,%llu,%u,%u,%.6f,%u,%d,%d,%s,%.9f,%.6f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%s,%s,%d,%d\n",
+        csv_field(s.name).c_str(), (unsigned long long)s.file_size, s.rec, s.m, a.loss, a.seed, a.timeout_ms,
+        a.adaptive ? 1 : 0, s.state == State::DONE ? "ok" : "failed", s.elapsed(), mbps,
+        (unsigned long long)s.stats.data_pkts_first, (unsigned long long)s.stats.data_pkts_retx,
+        (unsigned long long)s.stats.recs_retx, (unsigned long long)s.stats.repair_rounds,
+        (unsigned long long)s.stats.ibo_sent, (unsigned long long)s.stats.timeouts,
+        (unsigned long long)total(s.garbler.attempts), (unsigned long long)total(s.garbler.sent),
+        (unsigned long long)total(s.garbler.drops), (unsigned long long)total(s.garbler.errors),
+        csv_field(s.failure_reason).c_str(), csv_field(s.teardown_warning).c_str(),
+        a.blast_timeout_ms, a.session_timeout_ms);
+    if (count < 0) ok = false;
+    if (std::fclose(file) != 0) ok = false;
+    if (!ok) std::fprintf(stderr, "warning: CSV write failed: %s\n", path.c_str());
+    return ok;
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--help") { usage(argv[0]); return 0; }
     Args args;
-    if (!parse_args(argc, argv, args)) {
-        std::fprintf(stderr,
-            "usage: %s <host> <port> <file> [--rec 256|512|1024] [--m 200..10000] [--loss p]\n"
-            "          [--seed s] [--timeout ms] [--adaptive] [--csv path] [--quiet]\n", argv[0]);
-        return 2;
-    }
-
-    // ---- IDLE: open file and initialize ----
-    Sender s;
-    s.rs = args.rec;
-    s.timeout_ms = args.timeout_ms;
-    s.adaptive = args.adaptive;
-    std::error_code ec;
-    s.file_size = fs::file_size(args.path, ec);
-    if (ec || s.file_size == 0) { std::fprintf(stderr, "cannot use file %s\n", args.path.c_str()); return 1; }
-    s.n_recs = num_records(s.file_size, s.rs);
-    if (s.n_recs > UINT32_MAX) { std::fprintf(stderr, "file too large for 32-bit record numbers\n"); return 1; }
-    std::string name = fs::path(args.path).filename().string();
-    if (name.empty() || name.size() > 255) { std::fprintf(stderr, "bad file name\n"); return 1; }
-
-    if (!resolve(args.host.c_str(), args.port, s.peer)) { std::fprintf(stderr, "cannot resolve %s\n", args.host.c_str()); return 1; }
-    s.sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s.sock < 0) { std::perror("socket"); return 1; }
-    set_socket_buffers(s.sock, !args.quiet);
-
-    std::random_device rd;
-    s.xid = rd();
-    Garbler g(args.loss, args.seed);
-    s.g = &g;
-
-    auto hdr = encode_file_hdr({s.xid, s.file_size, s.rs, args.m, name});
-    auto t_start = Clock::now();   // elapsed time starts at the first FILE_HDR attempt
-
-    // ---- IDLE -> WAIT_HDR_ACK ----
-    if (!s.send(hdr)) { std::perror("sendto"); return 1; }
-    s.st = State::WAIT_HDR_ACK;
-    s.retry = 0;
-    auto sent_at = Clock::now();
-    auto deadline = sent_at + std::chrono::milliseconds(args.timeout_ms);
-
-    uint8_t buf[MAX_DGRAM];
-    while (s.st == State::WAIT_HDR_ACK) {
-        int wait = ms_left(deadline);                    // expired deadline = timeout,
-        pollfd pfd{s.sock, POLLIN, 0};                   // even with packets waiting
-        int rc = wait == 0 ? 0 : poll(&pfd, 1, wait);
-        if (rc < 0) { if (errno == EINTR) continue; std::perror("poll"); s.st = State::FAILED; s.fail_reason = "poll error"; break; }
-
-        if (rc == 0) {                                   // event: timeout
-            s.stats.timeouts++;
-            if (s.retry == MAX_RETRIES) { s.st = State::FAILED; s.fail_reason = "setup timeout"; break; }
-            s.send(hdr);                                 // same FILE_HDR, same xid
-            s.retry++;
-            sent_at = Clock::now();
-            deadline = sent_at + std::chrono::milliseconds(args.timeout_ms);
-            continue;
-        }
-
-        sockaddr_in from{};
-        socklen_t flen = sizeof(from);
-        ssize_t n = recvfrom(s.sock, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &flen);
-        if (n <= 0) continue;
-        if (!same_peer(from, s.peer)) continue;          // wrong peer: discard, deadline unchanged
-
-        auto ack = decode_file_hdr_ack(buf, size_t(n));   // event: FILE_HDR_ACK?
-        if (!ack || ack->xid != s.xid) continue;
-        if (ack->rec_size != s.rs || ack->m < M_MIN || ack->m > args.m) continue;
-
-        if (s.retry == 0)
-            s.rtt_sample(std::chrono::duration<double, std::milli>(Clock::now() - sent_at).count());
-        s.m  = ack->m;                                    // valid ACK: blast size agreed
-        s.st = State::SEND_BLAST;
-    }
-
-    double setup_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
-    if (!args.quiet && s.st != State::FAILED)
-        std::printf("setup OK in %.1f ms: xid=%08x file=%s size=%llu records=%llu rec=%u M=%u rec/pkt=%d\n",
-                    setup_ms, s.xid, name.c_str(), (unsigned long long)s.file_size,
-                    (unsigned long long)s.n_recs, s.rs, s.m, recs_per_pkt(s.rs));
-
-    // ---- Blasts ----
-    if (s.st == State::SEND_BLAST) {
-        DiskReader reader(args.path, s.file_size, s.rs, s.m);
-        if (!reader.open()) { s.st = State::FAILED; s.fail_reason = "cannot open file"; }
-        else {
-            reader.start();
-            BlastBuf b;
-            uint32_t blasts_total = uint32_t((s.n_recs + s.m - 1) / s.m);
-            for (uint32_t i = 0; i < blasts_total && s.st != State::FAILED; i++) {
-                if (!reader.next(b)) { s.st = State::FAILED; s.fail_reason = "disk read error"; break; }
-                s.run_blast(b, buf);
-                if (!args.quiet && s.st != State::FAILED)
-                    std::printf("blast %u/%u [%u,%u] complete\n", i + 1, blasts_total, b.first, b.last);
-            }
-            if (s.st != State::FAILED) s.st = State::DONE;
-        }
-    }
-    double elapsed_s = std::chrono::duration<double>(Clock::now() - t_start).count();
-
-    // ---- Disconnect: not acknowledged, so send a few copies; the receiver
-    //      also lingers and answers a repeated final IS_BLAST_OVER. ----
-    if (s.st == State::DONE) {
-        auto bye = encode_disconnect(s.xid);
-        for (int i = 0; i < 3; i++) s.send(bye);
-    }
-
-    // ---- Summary ----
-    double mbps = s.st == State::DONE ? double(s.file_size) * 8 / elapsed_s / 1e6 : 0.0;
-    uint64_t sent = 0, dropped = 0;
-    for (int t = 1; t <= MSG_TYPES; t++) { sent += g.attempts[t]; dropped += g.drops[t]; }
-
-    if (s.st == State::DONE)
+    if (!parse_args(argc, argv, args)) { usage(argv[0]); return 2; }
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    Garbler garbler(args.loss, args.seed);
+    Sender sender(args, garbler);
+    try { sender.run(); }
+    catch (const std::exception& e) { sender.fail(e.what()); }
+    sender.cleanup();
+    double elapsed = sender.elapsed();
+    double mbps = sender.state == State::DONE && elapsed > 0 ? double(sender.file_size) * 8 / elapsed / 1e6 : 0;
+    if (sender.state == State::DONE)
         std::printf("BLAST sender: DONE %s %llu bytes in %.3f s = %.2f Mbps (rec=%u M=%u loss=%.2f)\n",
-                    name.c_str(), (unsigned long long)s.file_size, elapsed_s, mbps, s.rs, s.m, args.loss);
-    else
-        std::printf("BLAST sender: FAILED (%s) after %.3f s\n", s.fail_reason.c_str(), elapsed_s);
+            sender.name.c_str(), (unsigned long long)sender.file_size, elapsed, mbps, sender.rec, sender.m, args.loss);
+    else std::printf("BLAST sender: FAILED (%s) after %.3f s\n", sender.failure_reason.c_str(), elapsed);
     std::printf("blasts=%llu repair_rounds=%llu data_pkts=%llu+%llu retx records_retx=%llu timeouts=%llu "
-                "sent=%llu dropped=%llu%s\n",
-                (unsigned long long)s.stats.blasts, (unsigned long long)s.stats.repair_rounds,
-                (unsigned long long)s.stats.data_pkts_first, (unsigned long long)s.stats.data_pkts_retx,
-                (unsigned long long)s.stats.recs_retx, (unsigned long long)s.stats.timeouts,
-                (unsigned long long)sent, (unsigned long long)dropped,
-                args.adaptive ? (" final_timeout_ms=" + std::to_string(s.timeout_ms)).c_str() : "");
+        "attempts=%llu sent=%llu dropped=%llu local_errors=%llu\n",
+        (unsigned long long)sender.stats.blasts, (unsigned long long)sender.stats.repair_rounds,
+        (unsigned long long)sender.stats.data_pkts_first, (unsigned long long)sender.stats.data_pkts_retx,
+        (unsigned long long)sender.stats.recs_retx, (unsigned long long)sender.stats.timeouts,
+        (unsigned long long)total(garbler.attempts), (unsigned long long)total(garbler.sent),
+        (unsigned long long)total(garbler.drops), (unsigned long long)total(garbler.errors));
     if (!args.quiet)
-        for (int t = 1; t <= MSG_TYPES; t++)
-            if (g.attempts[t])
-                std::printf("  %-14s attempts=%llu drops=%llu\n", type_name(t),
-                            (unsigned long long)g.attempts[t], (unsigned long long)g.drops[t]);
-
-    if (!args.csv.empty()) append_csv(args.csv, args, s, name, elapsed_s, mbps);
-    close(s.sock);
-    return s.st == State::DONE ? 0 : 1;
+        for (int t = 1; t <= MSG_TYPES; ++t)
+            if (garbler.attempts[t])
+                std::printf("  %-14s attempts=%llu sent=%llu drops=%llu errors=%llu\n", type_name(t),
+                    (unsigned long long)garbler.attempts[t], (unsigned long long)garbler.sent[t],
+                    (unsigned long long)garbler.drops[t], (unsigned long long)garbler.errors[t]);
+    if (!sender.teardown_warning.empty()) std::fprintf(stderr, "warning: %s\n", sender.teardown_warning.c_str());
+    if (!args.csv.empty()) append_csv(args.csv, args, sender, mbps);
+    return sender.state == State::DONE ? 0 : 1;
 }

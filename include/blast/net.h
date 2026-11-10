@@ -3,6 +3,9 @@
 #include "blast/protocol.h"
 #include <array>
 #include <chrono>
+#include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <random>
 #include <netdb.h>
@@ -22,6 +25,8 @@ struct Garbler {
     std::bernoulli_distribution drop;
     std::array<uint64_t, MSG_TYPES + 1> attempts{};   // indexed by message type 1..MSG_TYPES
     std::array<uint64_t, MSG_TYPES + 1> drops{};
+    std::array<uint64_t, MSG_TYPES + 1> sent{};
+    std::array<uint64_t, MSG_TYPES + 1> errors{};
     Garbler(double p, uint32_t seed) : rng(seed), drop(p) {}
 };
 
@@ -37,12 +42,53 @@ inline bool send_with_loss(int sock, const sockaddr_in& to,
     }
     ssize_t n = sendto(sock, msg.data(), msg.size(), 0,
                        reinterpret_cast<const sockaddr*>(&to), sizeof(to));
-    return n == ssize_t(msg.size());
+    bool ok = n == ssize_t(msg.size());
+    if (t >= 1 && t <= MSG_TYPES) {
+        if (ok) g.sent[t]++; else g.errors[t]++;
+    }
+    return ok;
 }
 
 inline int ms_left(Clock::time_point deadline) {
-    auto d = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-    return d < 0 ? 0 : int(d);
+    auto d = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    return int(std::clamp<decltype(d)>(d, 0, INT_MAX));
+}
+
+enum class SendResult { SENT, DROPPED, ERROR, TIMED_OUT, CANCELLED };
+
+// Draw loss once per protocol attempt. An interrupted/would-block send retries
+// the same datagram without drawing loss again or inflating attempt counters.
+inline SendResult send_with_loss_until(int sock, const sockaddr_in& to,
+        const std::vector<uint8_t>& msg, Garbler& g, Clock::time_point deadline,
+        bool (*cancelled)() = nullptr) {
+    if (cancelled && cancelled()) return SendResult::CANCELLED;
+    if (Clock::now() >= deadline) return SendResult::TIMED_OUT;
+    int t = msg.empty() ? 0 : msg[0];
+    if (t < 1 || t > MSG_TYPES || msg.size() > UDP_PAYLOAD_MAX) {
+        errno = EINVAL;
+        return SendResult::ERROR;
+    }
+    g.attempts[t]++;
+    if (g.drop(g.rng)) { g.drops[t]++; return SendResult::DROPPED; }
+    for (;;) {
+        if (cancelled && cancelled()) return SendResult::CANCELLED;
+        if (Clock::now() >= deadline) return SendResult::TIMED_OUT;
+        ssize_t n = sendto(sock, msg.data(), msg.size(), MSG_DONTWAIT,
+                          reinterpret_cast<const sockaddr*>(&to), sizeof(to));
+        if (n == ssize_t(msg.size())) { g.sent[t]++; return SendResult::SENT; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd pfd{sock, POLLOUT, 0};
+            int rc = poll(&pfd, 1, std::min(ms_left(deadline), 50));
+            if (rc >= 0 && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) continue;
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc >= 0) errno = EIO;
+        } else if (n >= 0) {
+            errno = EIO;
+        }
+        g.errors[t]++;
+        return SendResult::ERROR;
+    }
 }
 
 inline bool same_peer(const sockaddr_in& a, const sockaddr_in& b) {

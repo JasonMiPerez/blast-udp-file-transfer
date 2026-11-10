@@ -20,3 +20,10 @@
 .env.*
 !.env.example
 *.log
+__pycache__/
+*.pyc
+
+# Local received files and raw experiment output
+/received/
+/results/*
+!/results/README.md
