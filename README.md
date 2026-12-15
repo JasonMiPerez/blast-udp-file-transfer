@@ -14,10 +14,10 @@ sender/receiver FSM.
 | Experiment | Configuration | Completion and integrity evidence |
 | --- | --- | --- |
 | Two-Mac baseline | 10 MiB, 256-byte records, fixed/adaptive timeouts, 0-40% simulated loss | 29 of 30 sender attempts completed; one fixed-timeout attempt at 40% loss reached the session deadline. |
-| WSL2-to-macOS extension | 15 MiB, 512/1,024-byte records, adaptive timeouts, 0-40% simulated loss | All 20 transfers completed. A later offline audit freshly hashed all 20 retained received files against the experiment's recorded source digest. |
+| WSL2-to-macOS extension | 15 MiB, 512/1,024-byte records, adaptive timeouts, 0-40% simulated loss | All 20 transfers completed. A later offline audit hashed the retained sender input and all 20 received files; their SHA-256 digests matched. |
 
-These are separate experiments with different settings. The source sender file
-was not rehashed during the later audit. See [results and measurement scope](results/README.md)
+These are separate experiments with different settings. See
+[results and measurement scope](results/README.md)
 for settings, the rounded extension table, and limitations.
 
 **My receiver contribution:** missing-record tracking, duplicate handling,

@@ -35,8 +35,12 @@ Means are calculated from the rounded report values, with decimal half-up roundi
 **All 20 transfers completed.** A December 15, 2026 offline audit matched the
 sender, receiver and attempt records and freshly hashed the 20 retained received
 files. Every file had the expected 15,728,640-byte size and SHA-256 matching the
-source digest recorded during the experiment. The original WSL sender file was
-not independently rehashed during the audit, and transfers were not rerun.
+source digest recorded during the experiment. A subsequent independent hash of
+the retained WSL sender input also matched that digest. The sender logs identify
+the input by name and size across all 20 attempts; the experiment manifest
+records the same byte count and digest. The input and received files each had
+SHA-256 `5414d777722a5ca9442e329e782110c262eea47c6861092cec69090266a52470`.
+These are offline checks of retained files, not a rerun of the transfers.
 
 The [rounded result table](wsl2-macos-15mib-summary.csv) was transcribed from
 Appendix A of the November 2026 final report and checked against the recovered
