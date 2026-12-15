@@ -45,7 +45,7 @@ wire format, including at most 150 missing ranges per repair reply. See the
 - Limit DATA packets to five records and five segments. For 512- and 1,024-byte
   records, use fewer records per packet so the full IP packet, including all
   headers, fits the planned 1,500-byte MTU.
-- Share the garbler, testing, and report work. Yusuf owns the sender; Jason owns
+- Share the garbler, testing, and report work. Yusuf handles the sender; I handle
   the receiver.
 
 The team's five-record cap is more conservative than the handout's maximum of

@@ -114,10 +114,10 @@ The garbler deliberately drops outgoing datagrams with the selected probability.
 Apply loss at **both** endpoints for the team's experiment profile:
 
 ```sh
-# Jason
+# Receiver
 ./bin/receiver 50000 received-run2 --loss 0.2 --seed 2 --listen-timeout 300000 --csv results/receiver.csv
 
-# Yusuf
+# Sender
 ./bin/sender RECEIVER_IP 50000 "/path/to/file" --loss 0.2 --seed 1 --csv results/sender.csv
 ```
 
@@ -221,8 +221,8 @@ receiver and one writer per file; incompatible existing headers produce a warnin
 - [Test details](tests/README.md): individual suites and what they verify.
 
 The retained experiments include a two-Mac baseline and a Linux/WSL2-to-macOS
-extension. Fresh offline protocol and receiver-writer checks also passed during
-the portfolio audit; the network experiments were not rerun in that audit.
+extension. Offline protocol and receiver-writer checks passed on December 15,
+2026; those checks did not rerun the historical network experiments.
 Historical measurements, their limitations, and separate completion counts are
 summarized in [results](results/README.md).
 

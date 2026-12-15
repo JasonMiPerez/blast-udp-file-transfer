@@ -111,7 +111,7 @@ Sanitizer runs are not suitable for reporting normal throughput.
 
 These are **loopback measurements**: both processes run on one computer. They
 check the full implementation and provide reproducible local comparisons, but
-they do not measure a link between Jason's and Yusuf's computers. They also share
+they do not measure a link between my computer and Yusuf's. They also share
 one machine's CPU and disk resources.
 
 For the final assignment, build and validate both programs on Linux as required

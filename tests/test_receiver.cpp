@@ -1,4 +1,4 @@
-// test_receiver.cpp -- TEST STUB ONLY, not the real receiver (that's Jason's part).
+// test_receiver.cpp -- TEST STUB ONLY; the production receiver is in src/receiver/receiver.cpp.
 // Answers FILE_HDR with FILE_HDR_ACK so the sender's setup phase can be tested alone.
 //
 // Usage: ./test_receiver [port] [--drop-acks N] [--cap-m M]
